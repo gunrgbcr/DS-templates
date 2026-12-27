@@ -370,20 +370,46 @@ struct Decoder {
   }
   // ---- slower path for the few ambiguous shots: exact re-weighting on the defects plus all touched nodes, repeated both ways ----
   std::vector<Short> sh; std::vector<int> used2; long budget = 0;  // vector operations left for strong(); set by the caller of the slow tier
-  void solveWith(int gi, const std::vector<int>& other, int* mt) {
+  void solveWith(int gi, const std::vector<int>& other, int* mt) { prep(gi, other); sv->solve(nd, M, B, mt); }
+  void prep(int gi, const std::vector<int>& other) {  // exact distances of graph gi, given that the edges `other` of the other graph fired
     const Graph& g = G[gi]; int n = dn[gi]; nd = n; memcpy(X, dl[gi], 4 * n); at.assign(g.n, -1); for (int i = 0; i < n; i++) at[X[i]] = i;
     auto id = [&](int v) { if (at[v] < 0) { if (nd >= N - 16) return -1; X[nd] = v; at[v] = nd++; } return at[v]; };
     sh.clear(); for (int e : other) for (auto q : imp[1 - gi][e]) { q.u = id(q.u); if (q.u < 0) continue; if (q.v >= 0) { q.v = id(q.v); if (q.v < 0) continue; } sh.push_back(q); }
-    fill(g); int nv = (nd + 31) >> 5;
+    fill(g); int nv = (nd + 31) >> 5; auto lanes = [&](int k) { return k < nd >> 5 ? ~0u : (nd & 31) ? (1u << (nd & 31)) - 1 : 0u; };
     for (int i = 0; i < nd; i++) M->a[i][i] = 0;
-    for (auto& q : sh) if (q.v >= 0) for (int s = 0, u = q.u, v = q.v; s < 2; s++, std::swap(u, v)) for (int x = 0; x < nd; x++) {
-      i16* m = M->a[x]; int c = m[u] + q.val; if (c >= m[v]) continue; __m512i cv = _mm512_set1_epi16(c);
-      for (int k = 0; k < nv; k++) _mm512_store_si512(m + 32 * k, _mm512_min_epi16(_mm512_load_si512(m + 32 * k), _mm512_adds_epi16(cv, _mm512_load_si512(M->a[v] + 32 * k))));
-      putB(x, std::min(32000, c + B0[v])); putB(x, std::min(32000, c + B1[v]));
+    alignas(64) i16 cu[N], cv[N];  // the matrix is symmetric: columns u and v are read as rows, as they were before this link
+    for (auto& q : sh) if (q.v >= 0) {
+      memcpy(cu, M->a[q.u], 64 * nv); memcpy(cv, M->a[q.v], 64 * nv); const __m512i w = _mm512_set1_epi16(q.val);
+      for (int s = 0; s < 2; s++) {
+        const i16 *from = s ? cv : cu, *to = s ? cu : cv; int v = s ? q.u : q.v;
+        for (int k = 0; k < nv; k++) for (u32 m = _mm512_mask_cmplt_epi16_mask(lanes(k), _mm512_adds_epi16(_mm512_load_si512(from + 32 * k), w), _mm512_load_si512(to + 32 * k)); m; m &= m - 1) {
+          int x = 32 * k + __builtin_ctz(m), c = from[x] + q.val; i16* r = M->a[x]; const __m512i cw = _mm512_set1_epi16(c);
+          for (int j = 0; j < nv; j++) _mm512_store_si512(r + 32 * j, _mm512_min_epi16(_mm512_load_si512(r + 32 * j), _mm512_adds_epi16(cw, _mm512_load_si512(M->a[v] + 32 * j))));
+          putB(x, std::min(32000, c + B0[v])); putB(x, std::min(32000, c + B1[v]));
+        }
+      }
     }
-    for (auto& q : sh) if (q.v < 0) for (int x = 0; x < nd; x++) putB(x, std::min(32000, M->a[x][q.u] + q.val));
+    for (auto& q : sh) if (q.v < 0) for (int k = 0; k < nv; k++) {
+      __m512i t = _mm512_min_epi16(_mm512_adds_epi16(_mm512_load_si512(M->a[q.u] + 32 * k), _mm512_set1_epi16(q.val)), _mm512_set1_epi16(32000)), b0 = _mm512_load_si512(B0 + 32 * k), b1 = _mm512_load_si512(B1 + 32 * k);
+      __mmask32 odd = _mm512_test_epi16_mask(t, _mm512_set1_epi16(1)), l = lanes(k);
+      _mm512_store_si512(B0 + 32 * k, _mm512_mask_min_epi16(b0, l & ~odd, b0, t)); _mm512_store_si512(B1 + 32 * k, _mm512_mask_min_epi16(b1, l & odd, b1, t));
+    }
     for (int i = 0; i < nd; i++) M->a[i][i] = INF;
-    budget -= (long)sh.size() * nd + (long)n * n * n / 32; minB(); next = nd; nd = n; sv->solve(n, M, B, mt);
+    budget -= (long)sh.size() * nd + (long)n * n * n / 32; minB(); next = nd; nd = n;
+  }
+  // Joint gap: the best explanation of each class, weight of graph 1 plus weight of graph 0 given graph 1, each class allowed its own re-weighted
+  // matching of graph 1. Stops after one exact re-weighting (quick = true) when that names p0 again with a gap of `sure` or more. Fixed amount of work (three re-weightings of graph 0, two of graph 1). Call right after decode(); sets confidence.
+  std::vector<int> jU, jN[2], jE[2]; bool quick = false; int joint(int* mt, int p0, float sure, float enough) {
+    if (!LR) { LR = 32000; for (int u = 0; u < G[0].n; u++) LR = std::min(LR, G[0].b[0][u] + G[0].b[1][u]); }
+    int best[2] = {1 << 30, 1 << 30}; jU = used; std::sort(jU.begin(), jU.end());
+    prep(0, jU); sv->solve(nd, M, B, mt); { int c = conf(P.thr); quick = c >= sure * 2 * P.scale && parity(mt) == p0; if (quick) { confidence = c / (2 * P.scale); return p0; } }
+    auto eval = [&](const std::vector<int>& b, bool keep) { if (!keep) prep(0, b); int cb = 0; for (int e : b) cb += G[1].E[e].val; for (int c = 0; c < 2; c++) { best[c] = std::min(best[c], solveClass(c, mt, keep) + cb); if (keep) jE[c] = used2; } };
+    eval(jU, true); int first = best[0] - best[1];
+    if (std::abs(first) < enough * 2 * P.scale) for (int c = 0; c < 2; c++) {
+      solveWith(1, jE[c], mt); edges(1, mt); jN[c] = used2; std::sort(jN[c].begin(), jN[c].end());
+      if (jN[c] != jU && !(c && jN[1] == jN[0])) eval(jN[c], false);
+    }
+    confidence = std::abs(best[1] - best[0]) / (2 * P.scale); return best[1] < best[0];
   }
   long pwork = 0;  // calls of path() since edges()/solveClass() began; beyond the cap the plain shortest path is used
   void path(const Graph& g, int x, int y, int dep) {
@@ -408,16 +434,16 @@ struct Decoder {
   void edges(int gi, const int* mt) { used2.clear(); pwork = 0; for (int i = 0; i < nd; i++) { if (mt[i] == BND) pathB(G[gi], i, B[i] & 1); else if (mt[i] > i) path(G[gi], i, mt[i], 0); } }
   // best matching of graph 0 with the observable forced to c, on the current re-weighted matrix; edges into used2
   Mat* M2 = (Mat*)aligned_alloc(64, sizeof(Mat)); int LR = 0;
-  int solveClass(int c, int* mt) {
+  int solveClass(int c, int* mt, bool walk = true) {
     int n = nd; alignas(64) i16 L[N];
     for (int i = 0; i < n; i++) { L[i] = B0[i]; for (int j = 0; j < n; j++) M2->a[i][j] = i == j ? INF : std::min<int>(M->a[i][j], std::min(32000, B1[i] + B1[j])); }
     if (c) { for (int i = 0; i < n; i++) M2->a[i][n] = M2->a[n][i] = B1[i]; M2->a[n][n] = INF; L[n] = LR; }
     sv->solve(n + c, M2, L, mt); int cost = 0; used2.clear(); pwork = 0; const Graph& g = G[0];
     for (int i = 0; i < n + c; i++) {
       int j = mt[i];
-      if (j == BND) { cost += L[i]; if (i < n) pathB(g, i, 0); else { int bu = 0; for (int u = 0; u < g.n; u++) if (g.b[0][u] + g.b[1][u] < g.b[0][bu] + g.b[1][bu]) bu = u; baseB(g, bu, 0); baseB(g, bu, 1); } }
-      else if (j == n) { cost += B1[i]; pathB(g, i, 1); }
-      else if (j > i) { cost += M2->a[i][j]; if (M2->a[i][j] < M->a[i][j]) { pathB(g, i, 1); pathB(g, j, 1); } else path(g, i, j, 0); }
+      if (j == BND) { cost += L[i]; if (!walk) continue; if (i < n) pathB(g, i, 0); else { int bu = 0; for (int u = 0; u < g.n; u++) if (g.b[0][u] + g.b[1][u] < g.b[0][bu] + g.b[1][bu]) bu = u; baseB(g, bu, 0); baseB(g, bu, 1); } }
+      else if (j == n) { cost += B1[i]; if (walk) pathB(g, i, 1); }
+      else if (j > i) { cost += M2->a[i][j]; if (!walk) continue; if (M2->a[i][j] < M->a[i][j]) { pathB(g, i, 1); pathB(g, j, 1); } else path(g, i, j, 0); }
     }
     return cost;
   }
