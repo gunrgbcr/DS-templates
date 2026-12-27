@@ -31,7 +31,7 @@ struct Solver {
   int n, nv; const Mat* D; const i16* b;
   alignas(64) i16 r[N], sl[N], arg[N], top[N];
   u32 val[MV], S[MV], T[MV], mem[2 * N][MV];
-  int z[2 * N], base[2 * N], mate[2 * N], pu[2 * N], pv[2 * N], lab[2 * N], seen[2 * N], stamp = 0;
+  int z[2 * N], base[2 * N], mate[2 * N], pu[2 * N], pv[2 * N], lab[2 * N], seen[2 * N] = {}, stamp = 0;
   int nk[2 * N]; i16 kid[2 * N][N / 2], eu[2 * N][N / 2], ev[2 * N][N / 2];
   int freeIds[N], nfree; std::vector<int> tree;
   long nsearch = 0, nsteps = 0;
@@ -184,7 +184,7 @@ struct Graph {
   const i16* row(int i) const { return &T[(size_t)i * n]; }
 };
 
-struct Params { int perturb = 1, margin = 400; double scale = 100; double minGain = 0; int r1 = 1700, r2 = 1700, solo = 1, thr = 800, iters = 12; };
+struct Params { int perturb = 1, margin = 400; double scale = 100; double minGain = 0; int r1 = 1400, r2 = 1700, solo = 1, thr = 800, iters = 12; };
 
 struct Decoder {
   Params P; int D = 0, nbytes = 0; Graph G[2];  // 0: carries the observable, 1: the other
@@ -192,6 +192,8 @@ struct Decoder {
   std::vector<std::vector<Short>> imp[2];  // imp[g][edge of g] -> implied edges in the other graph
   Mat* M; Solver* sv; float confidence = 0; double nB = 0; int next = 0;
   Decoder() { M = (Mat*)aligned_alloc(64, sizeof(Mat)); sv = new Solver; }
+  ~Decoder() { free(M); free(M2); delete sv; }
+  Decoder(const Decoder&) = delete; Decoder& operator=(const Decoder&) = delete;
   static double comb(double a, double b) { return a * (1 - b) + b * (1 - a); }
   i16 val(double p, int par) const { p = std::min(p, 0.5 - 1e-9); return (i16)std::min(32000L, 2 * lround(P.scale * log((1 - p) / p)) + par); }
 
@@ -287,15 +289,15 @@ struct Decoder {
 #else
   void lap(int) {}
 #endif
-  int nd = 0; alignas(64) int X[N]; alignas(64) i16 B0[N], B1[N], B[N]; i16 pos[8192];
+  int nd = 0; alignas(64) int X[N + 16] = {}; alignas(64) i16 B0[N] = {}, B1[N] = {}, B[N] = {};
   int dl[2][N], dn[2]; std::vector<int> used;
   void fill(const Graph& g) {
+    for (int j = nd; j & 15; j++) X[j] = 0;
     for (int i = 0; i < nd; i++) {
       const i16* t = g.row(X[i]); i16* m = M->a[i];
       for (int j = 0; j < nd; j += 16) _mm256_store_si256((__m256i*)(m + j), _mm512_cvtepi32_epi16(_mm512_i32gather_epi32(_mm512_load_si512(X + j), t, 2)));
       m[i] = INF; B0[i] = g.b[0][X[i]]; B1[i] = g.b[1][X[i]];
     }
-    for (int j = nd; j & 15; j++) X[j] = 0;
   }
   void minB() { for (int i = 0; i < nd; i++) B[i] = std::min(B0[i], B1[i]); }
   void putB(int x, int v) { i16& t = (v & 1) ? B1[x] : B0[x]; if (v < t) t = v; }
@@ -313,11 +315,23 @@ struct Decoder {
       B0[x] = std::min(B0[x], r[b.n]); B1[x] = std::min(B1[x], r[b.n + 1]);
     }
   }
-  int pre0[256];
+  int pre0[256]; int mt[N]; std::vector<int> at;
+  static constexpr int MAXD = N - 32;  // more detections than this in one graph: greedy answer without any certainty
+  bool full = false;                   // set when the last answer came from greedy()
+  bool greedy(const uint8_t* s) {      // nearest free partner or boundary, graph 0 only
+    full = true; confidence = 0; dn[0] = dn[1] = 0; const Graph& g = G[0]; std::vector<int> v; int par = 0;
+    for (int k = 0; k < D; k++) if ((s[k >> 3] >> (k & 7) & 1) && side[k] == 0) v.push_back(loc[k]);
+    while (!v.empty()) {
+      int u = v.back(); v.pop_back(); const i16* t = g.row(u); int b = std::min(g.b[0][u], g.b[1][u]), at = -1;
+      for (size_t j = 0; j < v.size(); j++) if (t[v[j]] < b) b = t[v[j]], at = j;
+      par ^= b & 1; if (at >= 0) { v[at] = v.back(); v.pop_back(); }
+    }
+    return par;
+  }
   bool decode(const uint8_t* s) {
-    lap(7); dn[0] = dn[1] = 0; memset(bits, 0, ((G[0].n >> 6) + 9) * 8);
-    for (int o = 0; o < nbytes; o += 8) { uint64_t w = 0; memcpy(&w, s + o, std::min(8, nbytes - o)); for (; w; w &= w - 1) { int k = 8 * o + __builtin_ctzll(w); int g = side[k]; dl[g][dn[g]++] = loc[k]; } }
-    lap(0); static int mt[N]; used.clear(); nd = dn[1];
+    lap(7); full = false; dn[0] = dn[1] = 0; memset(bits, 0, ((G[0].n >> 6) + 9) * 8);
+    for (int o = 0; o < nbytes; o += 8) { uint64_t w = 0; memcpy(&w, s + o, std::min(8, nbytes - o)); for (; w; w &= w - 1) { int k = 8 * o + __builtin_ctzll(w); if (k >= D) break; int g = side[k]; if (dn[g] >= MAXD) return greedy(s); dl[g][dn[g]++] = loc[k]; } }
+    lap(0); used.clear(); nd = dn[1];
     if (nd) {
       const Graph& g = G[1]; memcpy(X, dl[1], 4 * nd); fill(g); minB(); lap(1); sv->solve(nd, M, B, mt); lap(2);
       for (int i = 0; i < nd; i++) {
@@ -325,7 +339,7 @@ struct Decoder {
         else if (mt[i] > i) { int x = X[i], y = X[mt[i]]; while (x != y) { int e = g.nx[(size_t)y * g.n + x]; used.push_back(e); x ^= g.E[e].u ^ g.E[e].v; } }
       }
     }
-    lap(3); const Graph& g = G[0]; nd = dn[0]; if (!nd) return false;
+    lap(3); const Graph& g = G[0]; nd = dn[0]; if (!nd) { confidence = P.thr / (2 * P.scale); return false; }
     memcpy(X, dl[0], 4 * nd); for (int i = 0; i < nd; i++) { bits[X[i] >> 6] |= 1ull << (X[i] & 63); }
     for (int k = 0, c = 0; k <= (g.n >> 6) + 8; k++) pre0[k] = c, c += __builtin_popcountll(bits[k]);
     fill(g); lap(4); 
@@ -333,7 +347,7 @@ struct Decoder {
     minB(); lap(5); sv->solve(nd, M, B, mt); 
     int par = parity(mt); nB += used.size(); lap(6);
     int c = conf(P.thr); confidence = c / (2 * P.scale);
-    par0 = par; if (c < P.thr && P.iters) { nstrong++; par = strong(mt, P.iters); }
+    par0 = par; 
     lap(3);
     return par;
   }
@@ -355,9 +369,9 @@ struct Decoder {
     }
   }
   // ---- slower path for the few ambiguous shots: exact re-weighting on the defects plus all touched nodes, repeated both ways ----
-  std::vector<Short> sh; std::vector<int> used2;
+  std::vector<Short> sh; std::vector<int> used2; long budget = 0;  // vector operations left for strong(); set by the caller of the slow tier
   void solveWith(int gi, const std::vector<int>& other, int* mt) {
-    const Graph& g = G[gi]; int n = dn[gi]; nd = n; memcpy(X, dl[gi], 4 * n); static std::vector<int> at; at.assign(g.n, -1); for (int i = 0; i < n; i++) at[X[i]] = i;
+    const Graph& g = G[gi]; int n = dn[gi]; nd = n; memcpy(X, dl[gi], 4 * n); at.assign(g.n, -1); for (int i = 0; i < n; i++) at[X[i]] = i;
     auto id = [&](int v) { if (at[v] < 0) { if (nd >= N - 16) return -1; X[nd] = v; at[v] = nd++; } return at[v]; };
     sh.clear(); for (int e : other) for (auto q : imp[1 - gi][e]) { q.u = id(q.u); if (q.u < 0) continue; if (q.v >= 0) { q.v = id(q.v); if (q.v < 0) continue; } sh.push_back(q); }
     fill(g); int nv = (nd + 31) >> 5;
@@ -369,13 +383,15 @@ struct Decoder {
     }
     for (auto& q : sh) if (q.v < 0) for (int x = 0; x < nd; x++) putB(x, std::min(32000, M->a[x][q.u] + q.val));
     for (int i = 0; i < nd; i++) M->a[i][i] = INF;
-    minB(); next = nd; nd = n; sv->solve(n, M, B, mt);
+    budget -= (long)sh.size() * nd + (long)n * n * n / 32; minB(); next = nd; nd = n; sv->solve(n, M, B, mt);
   }
+  long pwork = 0;  // calls of path() since edges()/solveClass() began; beyond the cap the plain shortest path is used
   void path(const Graph& g, int x, int y, int dep) {
     int m = M->a[x][y];
-    if (m >= g.row(X[y])[X[x]] - 1 || dep > 40) { int a = X[x], b = X[y]; while (a != b) { int e = g.nx[(size_t)b * g.n + a]; used2.push_back(e); a ^= g.E[e].u ^ g.E[e].v; } return; }
+    if (m >= g.row(X[y])[X[x]] - 1 || dep > 40 || ++pwork > 4000) { int a = X[x], b = X[y]; while (a != b) { int e = g.nx[(size_t)b * g.n + a]; used2.push_back(e); a ^= g.E[e].u ^ g.E[e].v; } return; }
     for (auto& q : sh) if (((q.u == x && q.v == y) || (q.u == y && q.v == x)) && q.val <= m + 1) { used2.push_back(q.e); return; }
     int bk = -1, bd = 1 << 30; for (int k = 0; k < next; k++) if (k != x && k != y) { int d = M->a[x][k] + M->a[k][y]; if (d < bd) bd = d, bk = k; }
+    if (bk < 0) { pwork = 1 << 30; path(g, x, y, dep); return; }
     path(g, x, bk, dep + 1); path(g, bk, y, dep + 1);
   }
   void baseB(const Graph& g, int a, int p) { for (;;) { int e = g.nbp[p][a]; used2.push_back(e); p ^= g.E[e].par; if (g.E[e].v < 0) return; a ^= g.E[e].u ^ g.E[e].v; } }
@@ -385,17 +401,18 @@ struct Decoder {
     int bk = -1, bd = 1 << 30; const Short* bs = nullptr;
     for (auto& q : sh) if (q.v < 0 && (q.val & 1) == p) { int d = (q.u == x ? 0 : M->a[x][q.u]) + q.val; if (d < bd) bd = d, bk = q.u, bs = &q; }
     for (int k = 0; k < next; k++) if (k != x) { int d = M->a[x][k] + g.b[p][X[k]]; if (d < bd) bd = d, bk = k, bs = nullptr; }
+    if (bk < 0) { baseB(g, X[x], p); return; }
     if (bk != x) path(g, x, bk, 0);
     if (bs) used2.push_back(bs->e); else baseB(g, X[bk], p);
   }
-  void edges(int gi, const int* mt) { used2.clear(); for (int i = 0; i < nd; i++) { if (mt[i] == BND) pathB(G[gi], i, B[i] & 1); else if (mt[i] > i) path(G[gi], i, mt[i], 0); } }
+  void edges(int gi, const int* mt) { used2.clear(); pwork = 0; for (int i = 0; i < nd; i++) { if (mt[i] == BND) pathB(G[gi], i, B[i] & 1); else if (mt[i] > i) path(G[gi], i, mt[i], 0); } }
   // best matching of graph 0 with the observable forced to c, on the current re-weighted matrix; edges into used2
   Mat* M2 = (Mat*)aligned_alloc(64, sizeof(Mat)); int LR = 0;
   int solveClass(int c, int* mt) {
     int n = nd; alignas(64) i16 L[N];
     for (int i = 0; i < n; i++) { L[i] = B0[i]; for (int j = 0; j < n; j++) M2->a[i][j] = i == j ? INF : std::min<int>(M->a[i][j], std::min(32000, B1[i] + B1[j])); }
     if (c) { for (int i = 0; i < n; i++) M2->a[i][n] = M2->a[n][i] = B1[i]; M2->a[n][n] = INF; L[n] = LR; }
-    sv->solve(n + c, M2, L, mt); int cost = 0; used2.clear(); const Graph& g = G[0];
+    sv->solve(n + c, M2, L, mt); int cost = 0; used2.clear(); pwork = 0; const Graph& g = G[0];
     for (int i = 0; i < n + c; i++) {
       int j = mt[i];
       if (j == BND) { cost += L[i]; if (i < n) pathB(g, i, 0); else { int bu = 0; for (int u = 0; u < g.n; u++) if (g.b[0][u] + g.b[1][u] < g.b[0][bu] + g.b[1][bu]) bu = u; baseB(g, bu, 0); baseB(g, bu, 1); } }
@@ -417,17 +434,21 @@ struct Decoder {
     
     eval(U0); start[0] = Ed[0]; start[1] = Ed[1];
     for (int c = 0; c < 2; c++) { Ed[c] = start[c]; U = U0;
-      for (int k = 10; k < it; k++) { solveWith(1, Ed[c], mt); edges(1, mt); std::vector<int> nu = used2; std::sort(nu.begin(), nu.end()); if (nu == U) break; U = nu; eval(U); } }
+      for (int k = 10; k < it; k++) { solveWith(1, Ed[c], mt); edges(1, mt); std::vector<int> nu = used2; std::sort(nu.begin(), nu.end()); if (nu == U || budget < 0) break; U = nu; eval(U); } }
     // local search: forbid one pair of the graph-1 matching at a time
-    if (std::abs(best[1] - best[0]) < P.margin) for (int r = 0; r < P.perturb; r++) for (int c = 0; c < 2; c++) {
+    if (std::abs(best[1] - best[0]) < P.margin && budget > 0) for (int r = 0; r < P.perturb; r++) for (int c = 0; c < 2; c++) {
       int before = best[0] + best[1]; std::vector<int> E = bestE[c]; solveWith(1, E, mt); int n = nd; std::vector<int> m0(mt, mt + n); std::vector<std::vector<int>> cand;
-      for (int i = 0; i < n; i++) if (m0[i] == BND || m0[i] > i) {
+      for (int i = 0; i < n && budget > 0; i++) if (m0[i] == BND || m0[i] > i) {
+        budget -= (long)n * n * n / 32;
         int j = m0[i]; i16 sv0; if (j == BND) sv0 = B[i], B[i] = 30000; else sv0 = M->a[i][j], M->a[i][j] = M->a[j][i] = INF;
-        sv->solve(n, M, B, mt); if (j == BND) B[i] = sv0; else M->a[i][j] = M->a[j][i] = sv0;
+        sv->solve(n, M, B, mt); bool ok = true;  // a graph with no other way out answers with a forbidden link (for one detection: with itself)
+        for (int x = 0; x < n; x++) if (mt[x] == x || (mt[x] == BND ? B[x] : M->a[x][mt[x]]) >= 30000) ok = false;
+        if (j == BND) B[i] = sv0; else M->a[i][j] = M->a[j][i] = sv0;
+        if (!ok) continue;
         edges(1, mt); std::vector<int> nu = used2; std::sort(nu.begin(), nu.end()); int cb = 0; for (int e : nu) cb += G[1].E[e].val;
         if (cb < std::max(best[0], best[1]) && std::find(tried.begin(), tried.end(), nu) == tried.end()) tried.push_back(nu), cand.push_back(nu);
       }
-      for (auto& u : cand) eval(u);
+      for (auto& u : cand) { if (budget < 0) break; eval(u); }
       if (r && best[0] + best[1] == before) break;
     }
     confidence = std::abs(best[1] - best[0]) / (2 * P.scale);

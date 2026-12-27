@@ -13,5 +13,5 @@ dec = T.TesseractConfig(dem=stim.DetectorErrorModel.from_file(str(case / "model.
 pred = np.zeros(len(idx), np.uint8); t0 = time.time()
 for i in range(0, len(idx), 100):
     j = idx[i:i + 100]; pred[i:i + 100] = np.asarray(dec.decode_batch(np.unpackbits(D[j], axis=1, bitorder="little")[:, :nd].astype(bool)))[:, 0]
-    np.savez(case / f"ref_{part}.npz", idx=idx[:i + 100], pred=pred[:i + 100], kind=kind[:i + 100], total=len(idx), sec=time.time() - t0)
+    np.savez(case / f"ref_{part}.npz", idx=idx[:i + 100], pred=pred[:i + 100], kind=kind[:i + 100], total=len(idx), n=n, sec=time.time() - t0)
 print("done", case.name, part, len(idx), time.time() - t0)

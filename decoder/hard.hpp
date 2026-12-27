@@ -53,7 +53,7 @@ struct HardDecoder {
     std::vector<std::vector<std::pair<int,float>>> adj(nd); B.assign(nd,INF);
     BL.assign(nd,0); std::vector<float> BO(nd,INF); for(auto&c:C) if(c.v<0&&c.obs)BO[c.u]=std::min(BO[c.u],c.w);
     for(auto&c:C){ if(c.v<0)B[c.u]=std::min(B[c.u],c.w); else {adj[c.u].push_back({c.v,c.w});adj[c.v].push_back({c.u,c.w});} }
-    dist.assign((size_t)nd*nd,INF); graph.assign(nd,-1);
+    dist.assign((size_t)nd*nd+16,INF); graph.assign(nd,-1);
     typedef std::pair<float,int> Q;
     auto run=[&](float*d,std::priority_queue<Q,std::vector<Q>,std::greater<Q>>&q){ while(!q.empty()){auto [x,u]=q.top();q.pop(); if(x>d[u])continue; for(auto&[v,w]:adj[u]) if(x+w<d[v]){d[v]=x+w;q.push({d[v],v});}} };
     for(int s=0;s<nd;s++){ std::priority_queue<Q,std::vector<Q>,std::greater<Q>> q; float*d=&dist[(size_t)s*nd]; d[s]=0; q.push({0,s}); run(d,q); }
@@ -143,47 +143,77 @@ struct HardDecoder {
     s_n++; reduced(); tm[0]+=tsc()-t0;
     int r=sweep(P.delta,P.eps,P.K); if(r<0){esc++; r=sweep(P.delta+2,P.eps*0.03f,P.K*10);} if(r<0)r=sweep(P.delta+4,P.eps*0.01f,P.K*20); if(r<0)r=sweep(P.delta+5,P.eps*0.001f,P.K*50);
     return r; }
-  int sweep(float delta,float eps,int K){
-    uint64_t t0=tsc(); const int n=S.size(); int nc=0; const int M=E.size();
-    for(int e=0;e<M;e++){ cand[nc]=e; nc+=red[e]<delta; } s_cand+=nc;
+  // ---- state tables: structure of arrays; the true key of state i is K[i]^gx; ht maps stored key -> index
+  struct Tab { std::vector<uint64_t> k; std::vector<float> p,q,f0,f1,pn; std::vector<int> z; size_t cap=0; void need(size_t m){ if(m+16>cap){ cap=m*2+64; k.resize(cap);p.resize(cap);q.resize(cap);f0.resize(cap);f1.resize(cap);pn.resize(cap);z.resize(cap);} } } T; size_t tn=0; uint64_t gx=0; size_t HN=0; int hsh=0; bool stale=true;
+  static inline uint64_t hv(uint64_t k){return k*0x9E3779B97F4A7C15ull;}
+  void rehash(size_t m){ HN=64; while(HN<m*2)HN*=2; if(ht.size()<HN)ht.resize(HN); std::memset(ht.data(),255,HN*4); hsh=64-__builtin_ctzll(HN); stale=false; for(size_t i=0;i<tn;i++)ins(i); }
+  inline void ins(size_t i){ size_t h=hv(T.k[i])>>hsh; while(ht[h]>=0)h=(h+1)&(HN-1); ht[h]=i; }
+  // class of a state: logical parity so far, completed by sending every open bit to its nearest boundary (lam = open bits whose nearest boundary carries L)
+  static constexpr uint64_t LB=1ull<<63;
+  static inline unsigned cls8(__m512i k,__m512i CL,bool gp){ return (uint8_t)(_mm512_test_epi64_mask(_mm512_popcnt_epi64(_mm512_and_si512(k,CL)),_mm512_set1_epi64(1))^(gp?0xff:0)); }
+  inline int cls1(uint64_t k)const{ return __builtin_popcountll(k&(LB|lam))&1; }
+  // keep states with q>=th[class] and none of the (true) bits db; no hash update
+  void compact(const float th[2],uint64_t db){ size_t j=0; const uint64_t want=gx&db; const __m512i D=_mm512_set1_epi64(db),Wt=_mm512_set1_epi64(want); const __m512 t0=_mm512_set1_ps(th[0]),t1=_mm512_set1_ps(th[1]); const __m512i CL=_mm512_set1_epi64(LB|lam); const bool gp=__builtin_popcountll(gx&(LB|lam))&1; uint64_t*k=T.k.data(); float*p=T.p.data(),*q=T.q.data(),*f0=T.f0.data(),*f1=T.f1.data();
+    for(size_t i=0;i<tn;i+=16){ __mmask16 m=tn-i>=16?0xffff:(1<<(tn-i))-1; __m512i a=_mm512_loadu_si512(k+i),b=_mm512_loadu_si512(k+i+8); __m512 Q=_mm512_loadu_ps(q+i);
+      if(db)m&=_mm512_cmpeq_epi64_mask(_mm512_and_si512(a,D),Wt)|_mm512_cmpeq_epi64_mask(_mm512_and_si512(b,D),Wt)<<8; m=_mm512_mask_cmp_ps_mask(m,Q,_mm512_mask_mov_ps(t0,cls8(a,CL,gp)|cls8(b,CL,gp)<<8,t1),_CMP_GE_OQ);
+      __m512 P0=_mm512_loadu_ps(p+i),X0=_mm512_loadu_ps(f0+i),X1=_mm512_loadu_ps(f1+i); int c0=__builtin_popcount(m&255),c=__builtin_popcount(m);
+      _mm512_storeu_si512(k+j,_mm512_maskz_compress_epi64(m&255,a)); _mm512_storeu_si512(k+j+c0,_mm512_maskz_compress_epi64(m>>8,b)); _mm512_storeu_ps(p+j,_mm512_maskz_compress_ps(m,P0)); _mm512_storeu_ps(q+j,_mm512_maskz_compress_ps(m,Q)); _mm512_storeu_ps(f0+j,_mm512_maskz_compress_ps(m,X0)); _mm512_storeu_ps(f1+j,_mm512_maskz_compress_ps(m,X1)); j+=c; }
+    tn=j; }
+  float mxc[2]; // best score per class
+  float maxq(){ __m512 m0=_mm512_setzero_ps(),m1=m0; const __m512i CL=_mm512_set1_epi64(LB|lam); const bool gp=cls1(gx); for(size_t i=0;i<tn;i+=16){ __mmask16 al=tn-i>=16?0xffff:(1<<(tn-i))-1,c=cls8(_mm512_loadu_si512(&T.k[i]),CL,gp)|cls8(_mm512_loadu_si512(&T.k[i+8]),CL,gp)<<8; __m512 q=_mm512_loadu_ps(&T.q[i]); m0=_mm512_mask_max_ps(m0,al&~c,m0,q); m1=_mm512_mask_max_ps(m1,al&c,m1,q); } mxc[0]=_mm512_reduce_max_ps(m0);mxc[1]=_mm512_reduce_max_ps(m1); return std::max(mxc[0],mxc[1]); }
+  float geps=1e-6f;
+  void thr(float eps,float th[2]){ float g=std::max(mxc[0],mxc[1])*std::min(geps,eps); for(int c=0;c<2;c++)th[c]=std::max(mxc[c]*eps,g); }
+  void topk(int K,float th[2]){ for(int c=0;c<2;c++){ tmp.clear(); for(size_t i=0;i<tn;i++)if(cls1(T.k[i]^gx)==c)tmp.push_back(T.q[i]); if((int)tmp.size()>K){ std::nth_element(tmp.begin(),tmp.begin()+(tmp.size()-K),tmp.end()); th[c]=std::max(th[c],tmp[tmp.size()-K]); } } }
+  long maxStates=1l<<40, work=0; bool capped=false; double s_edges=0;
+  float lm[2]; bool rev=false;   // log probability found per logical class (a lower bound: comparable between sweeps of one shot); rev = start from the other end
+  int sweep(float delta,float eps,int K){ int scaled=0; lm[0]=lm[1]=-1e9f;
+    uint64_t t0=tsc(); const int n=S.size(); int nc=0; const int M=E.size(); const long w0=work; capped=false;
+    { const __m512 dv=_mm512_set1_ps(delta); __m512i id=_mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15); int e=0; for(;e+16<=M;e+=16){ __mmask16 m=_mm512_cmp_ps_mask(_mm512_loadu_ps(&red[e]),dv,_CMP_LT_OQ); if(m){ alignas(64) int t[16]; _mm512_store_si512(t,_mm512_maskz_compress_epi32(m,_mm512_add_epi32(id,_mm512_set1_epi32(e)))); int c=__builtin_popcount(m); for(int i=0;i<c;i++)cand[nc++]=t[i]; } } for(;e<M;e++)if(red[e]<delta)cand[nc++]=e; } s_cand+=nc;
     dl.clear(); bool bad=false;
-    for(int i=0;i<nc;i++){ const Err&e=E[cand[i]]; seen[cand[i]]=0; Mask mk{}; 
-      for(int j=0;j<e.nd;j++){ int x=e.d[j]; int l=loc[x]; if(l<0){ if((int)dl.size()>=W*64){bad=true;l=0;} else {l=loc[x]=dl.size();dl.push_back(x);L[l].clear();nbm[l]=Mask{};} } mk.w[l>>6]|=1ull<<(l&63); }
-      for(int j=0;j<e.nd;j++){ int l=loc[e.d[j]]; if(l<0)continue; L[l].push_back(cand[i]); for(int q=0;q<W;q++)nbm[l].w[q]|=mk.w[q]; } }
+    for(int i=0;i<nc;i++){ const Err&e=E[cand[i]]; seen[cand[i]]=0; int ls[6]; 
+      for(int j=0;j<e.nd;j++){ int x=e.d[j]; int l=loc[x]; if(l<0){ if((int)dl.size()>=W*64){bad=true;} else {l=loc[x]=dl.size();dl.push_back(x);L[l].clear();nbm[l]=Mask{};} } ls[j]=l; }
+      for(int j=0;j<e.nd;j++){ int l=ls[j]; if(l<0)continue; L[l].push_back(cand[i]); for(int q=0;q<e.nd;q++)if(ls[q]>=0)nbm[l].w[ls[q]>>6]|=1ull<<(ls[q]&63); } }
     const int nl=dl.size(), nw=(nl+63)/64;
     for(int s:S){ if(loc[s]<0)bad=true; isdet[s]=1; }
     uint64_t t1=tsc(); tm[1]+=t1-t0;
     confidence=-1; int res=-1;
+    if(n>1000)bad=true;
     if(!bad){
-    A.clear(); lam=0; A.push_back({0,1.f,1.f,{1.f,1.f}}); MB[0]=MB[1]=0; base[0]=base[1]=0; usedever=0; mep++; gone.assign(n,0); nS16=(n+15)&~15; if(nS16>1024){bad=true;nS16=0;} for(int j=0;j<nS16;j++){yg[j]=j<n?y[j]:-INF;Sp[j]=j<n?S[j]:0;} uint64_t used=0, freeS=~0ull>>1; const uint64_t LB=1ull<<63;
+    T.need(64); tn=1; gx=0; T.k[0]=0;T.p[0]=T.q[0]=T.f0[0]=T.f1[0]=1; rehash(16); MB[0]=MB[1]=0; base[0]=base[1]=0; usedever=0; lam=0; mep++; gone.assign(n,0); nS16=(n+15)&~15; for(int j=0;j<nS16;j++){yg[j]=j<n?y[j]:-INF;Sp[j]=j<n?S[j]:0;} uint64_t used=0, freeS=~0ull>>1;
     Mask nt; for(int q=0;q<W;q++)nt.w[q]=~0ull; done.assign(nl,0);
-    alive.resize(nl); for(int i=0;i<nl;i++)alive[i]=i;
     for(int step=0;step<nl&&!bad;step++){
-      int bs=1<<30,l=-1; auto sco=[&](int x){ int c=0; for(int q=0;q<nw;q++)c+=__builtin_popcountll(nbm[x].w[q]&nt.w[q]); int sc=c*4096+x; if(sc<bs){bs=sc;l=x;} };
+      int bs=1<<30,l=-1; auto sco=[&](int x){ int c=0; for(int q=0;q<nw;q++)c+=__builtin_popcountll(nbm[x].w[q]&nt.w[q]); int sc=c*4096+(rev?4095-x:x); if(sc<bs){bs=sc;l=x;} };
       if(used){ for(uint64_t o=used;o;o&=o-1)sco(loc[sdet[__builtin_ctzll(o)]]); } else for(int x=0;x<nl;x++) if(!done[x])sco(x);
       int d=dl[l]; done[l]=1; for(int q=0;q<nw;q++)nt.w[q]&=~nbm[l].w[q];
       auto&LL=L[l]; int last=-1; { int k=0; for(int e:LL) if(!seen[e])LL[k++]=e; LL.resize(k); std::sort(LL.begin(),LL.end(),[&](int a,int b){return red[a]<red[b];}); last=k?LL[k-1]:-1; }
-      for(int e:LL){ seen[e]=1; uint64_t m=E[e].obs?LB:0, open=0; const Err&ee=E[e]; bool fresh=false;
-        for(int j=0;j<ee.nd;j++){ int x=ee.d[j]; if(slot[x]<0){ if(!freeS){bad=true;break;} uint64_t fr=freeS&~usedever; if(!fr){usedever=0;mep++;fr=freeS;} int b=__builtin_ctzll(fr); freeS&=~(1ull<<b); usedever|=1ull<<b; { int t=basis[x]; MB[t]|=1ull<<b; MB[1-t]&=~(1ull<<b); } slot[x]=b; sdet[b]=x; used|=1ull<<b; if(isdet[x]){open|=1ull<<b; int j=std::lower_bound(S.begin(),S.end(),x)-S.begin(); gone[j]=1; yg[j]=-INF; for(uint64_t o=used&~(1ull<<b);o;o&=o-1){int c=__builtin_ctzll(o); if(harg[c]==j)setbit(c,used&~(1ull<<b));}} setbit(b,used); fresh|=isdet[x]; } m|=1ull<<slot[x]; }
+      for(int e:LL){ seen[e]=1; uint64_t m=E[e].obs?LB:0, open=0; bool novel=false; const Err&ee=E[e]; bool fresh=false;
+        for(int j=0;j<ee.nd;j++){ int x=ee.d[j]; if(slot[x]<0){ if(!freeS){bad=true;break;} uint64_t fr=freeS&~usedever; if(!fr){usedever=0;mep++;fr=freeS;} int b=__builtin_ctzll(fr); freeS&=~(1ull<<b); usedever|=1ull<<b; { int t=basis[x]; MB[t]|=1ull<<b; MB[1-t]&=~(1ull<<b); } slot[x]=b; sdet[b]=x; if(BL[x])lam|=1ull<<b; else lam&=~(1ull<<b); used|=1ull<<b; novel=true; if(isdet[x]){open|=1ull<<b; int j=std::lower_bound(S.begin(),S.end(),x)-S.begin(); gone[j]=1; yg[j]=-INF; for(uint64_t o=used&~(1ull<<b);o;o&=o-1){int c=__builtin_ctzll(o); if(harg[c]==j)setbit(c,used&~(1ull<<b));}} setbit(b,used); fresh|=isdet[x]; } m|=1ull<<slot[x]; }
         if(bad)break;
-        if(fresh){ mep++; size_t bi=0; for(size_t i=1;i<A.size();i++) if(A[i].q>A[bi].q)bi=i; uint64_t k=A[bi].k^open; base[0]=cost(k&MB[0]); base[1]=cost(k&MB[1]); }
-        if(fresh) for(auto&s:A){ s.k^=open; s.f[0]=look(s.k&MB[0],0); s.f[1]=look(s.k&MB[1],1); s.q=s.p*s.f[0]*s.f[1]; }
-        const bool mx0=m&MB[0],mx1=m&MB[1]; const uint64_t db=e==last?1ull<<slot[d]:0; const float r=ee.r; const size_t N=A.size();
-        float mx=0; for(size_t i=0;i<N;i++)mx=std::max(mx,A[i].q); 
-        const float th=mx*(P.cls?P.geps:(e==last?eps:eps*P.mid));                       // children below th are never made
-        const float thp=th*fexp(-P.alpha*(base[0]+base[1]));
-        size_t HN=64; while(HN<N*3)HN*=2; if(ht.size()<HN)ht.resize(HN); std::memset(ht.data(),255,HN*4); const int sh=64-__builtin_ctzll(HN);
-        A2.resize(2*N); size_t o=0;
-        for(size_t i=0;i<N;i++){ const St&s=A[i]; if((s.k&db)||s.q<th)continue; size_t h=(s.k*0x9E3779B97F4A7C15ull)>>sh; while(ht[h]>=0)h=(h+1)&(HN-1); ht[h]=o; A2[o++]=s; }
-        for(size_t i=0;i<N;i++){ const St&s=A[i]; uint64_t k=s.k^m; float pp=s.p*r; if((k&db)||pp<thp)continue; size_t h=(k*0x9E3779B97F4A7C15ull)>>sh; int z; while((z=ht[h])>=0&&A2[z].k!=k)h=(h+1)&(HN-1);
-          if(z>=0){ A2[z].p+=pp; A2[z].q=A2[z].p*A2[z].f[0]*A2[z].f[1]; } else { float f0=mx0?look(k&MB[0],0):s.f[0],f1=mx1?look(k&MB[1],1):s.f[1],q=pp*f0*f1; if(q>=th){ ht[h]=o; A2[o++]={k,pp,q,{f0,f1}}; } } }
-        A2.resize(o); A.swap(A2); s_states+=o; if(P.cls)prune2(e==last?eps:eps*P.mid,K,LB|lam); else if((int)A.size()>K||mx<1e-12f)prune(e==last?eps:eps*P.mid,K);
-        if(A.empty()){bad=true;break;}
+        float mx=maxq(); s_edges++;
+        if(fresh){ if(tn>32){ size_t o=tn; float t2[2]; thr(eps,t2); compact(t2,0); if(tn<o)stale=true; } gx^=open; mep++; size_t bi=0; for(size_t i=1;i<tn;i++) if(T.q[i]>T.q[bi])bi=i; uint64_t k=T.k[bi]^gx; base[0]=cost(k&MB[0]); base[1]=cost(k&MB[1]);
+          for(size_t i=0;i<tn;i++){ uint64_t k=T.k[i]^gx; float a=look(k&MB[0],0),b=look(k&MB[1],1); T.f0[i]=a;T.f1[i]=b;T.q[i]=T.p[i]*a*b; } mx=maxq(); }
+        const bool mx0=m&MB[0],mx1=m&MB[1]; const uint64_t db=e==last?1ull<<slot[d]:0; const float r=ee.r; const size_t N=tn;
+        float th[2],thp[2]; thr(eps,th); { float f=fexp(-P.alpha*(base[0]+base[1])); thp[0]=th[0]*f;thp[1]=th[1]*f; } const __m512i CL=_mm512_set1_epi64(LB|lam); const bool gp=cls1(gx^m);   // children below th are never made
+        T.need(2*N+16); if(!novel&&(stale||HN<N*3))rehash(N*2);
+        uint64_t*Ka=T.k.data(); float*Pa=T.p.data(),*Pn=T.pn.data(),*Qa=T.q.data(),*F0=T.f0.data(),*F1=T.f1.data(); const int*HT=ht.data(); int*zl=T.z.data(); size_t nz=0;   // zl: states whose partner is missing and may be worth making
+        { const __m512i mv=_mm512_set1_epi64(m),mul=_mm512_set1_epi64(0x9E3779B97F4A7C15ull),hm1=_mm512_set1_epi64(HN-1),one=_mm512_set1_epi64(1),D=_mm512_set1_epi64(db),Wt=_mm512_set1_epi64((gx^m)&db); const __m256 rv=_mm256_set1_ps(r),tp=_mm256_set1_ps(thp[0]),tp1=_mm256_set1_ps(thp[1]); const __m128i sc=_mm_cvtsi32_si128(hsh);
+          if(novel){ const __m512 R=_mm512_set1_ps(r),TP=_mm512_set1_ps(thp[0]),TP1=_mm512_set1_ps(thp[1]); for(size_t i=0;i<N;i+=16){ __mmask16 all=N-i>=16?0xffff:(1<<(N-i))-1; __m512 p=_mm512_loadu_ps(Pa+i); _mm512_storeu_ps(Pn+i,p); all=_mm512_mask_cmp_ps_mask(all,_mm512_mul_ps(p,R),_mm512_mask_mov_ps(TP,cls8(_mm512_loadu_si512(Ka+i),CL,gp)|cls8(_mm512_loadu_si512(Ka+i+8),CL,gp)<<8,TP1),_CMP_GE_OQ); if(db)all&=_mm512_cmpeq_epi64_mask(_mm512_and_si512(_mm512_loadu_si512(Ka+i),D),Wt)|_mm512_cmpeq_epi64_mask(_mm512_and_si512(_mm512_loadu_si512(Ka+i+8),D),Wt)<<8; for(unsigned w=all;w;w&=w-1)zl[nz++]=i+__builtin_ctz(w); } }
+          else
+          for(size_t i=0;i<N;i+=8){ __mmask8 all=N-i>=8?0xff:(1<<(N-i))-1,todo=all,hit=0; __m512i k=_mm512_xor_si512(_mm512_loadu_si512(Ka+i),mv),h=_mm512_srl_epi64(_mm512_mullo_epi64(k,mul),sc); __m256i z=_mm256_set1_epi32(-1);
+            while(todo){ __m256i c=_mm512_mask_i64gather_epi32(_mm256_set1_epi32(-1),todo,h,HT,4); __mmask8 ne=_mm256_mask_cmpge_epi32_mask(todo,c,_mm256_setzero_si256()); __m512i kk=_mm512_mask_i32gather_epi64(k,ne,c,Ka,8); __mmask8 eq=_mm512_mask_cmpeq_epi64_mask(ne,kk,k); z=_mm256_mask_mov_epi32(z,eq,c); hit|=eq; todo=ne&~eq; if(todo)h=_mm512_and_si512(_mm512_add_epi64(h,one),hm1); }
+            __m256 p=_mm256_loadu_ps(Pa+i), o=_mm256_mmask_i32gather_ps(_mm256_setzero_ps(),hit,z,Pa,4); __m256 nw=_mm256_fmadd_ps(o,rv,p); _mm256_storeu_ps(Pn+i,nw); _mm256_storeu_ps(Qa+i,_mm256_mul_ps(nw,_mm256_mul_ps(_mm256_loadu_ps(F0+i),_mm256_loadu_ps(F1+i))));
+            __mmask8 mk=_mm256_mask_cmp_ps_mask(all&~hit,_mm256_mul_ps(p,rv),_mm256_mask_mov_ps(tp,cls8(_mm512_loadu_si512(Ka+i),CL,gp),tp1),_CMP_GE_OQ); if(db)mk&=_mm512_cmpeq_epi64_mask(_mm512_and_si512(_mm512_loadu_si512(Ka+i),D),Wt);
+            for(unsigned w=mk;w;w&=w-1)zl[nz++]=i+__builtin_ctz(w); } }
+        size_t o=N; for(size_t j=0;j<nz;j++){ int i=zl[j]; uint64_t ks=Ka[i]^m,k=ks^gx; float pp=Pa[i]*r,f0=mx0?look(k&MB[0],0):F0[i],f1=mx1?look(k&MB[1],1):F1[i],q=pp*f0*f1; if(q>=th[cls1(k)]){ Ka[o]=ks;Pn[o]=pp;Qa[o]=q;F0[o]=f0;F1[o]=f1;o++; } }
+        T.p.swap(T.pn); tn=o; s_states+=N; work+=N+64; if(work-w0>maxStates){bad=capped=true;break;}
+        if(db||tn>(size_t)K+K/2){ float t2[2]={th[0],th[1]}; if(db){ compact(th,db); if(!tn){bad=true;break;} maxq(); thr(eps,t2); } if(tn>(size_t)K)topk(K,t2); compact(t2,0);
+          if(mx<1e-12f)scaled++; if(mx<1e-12f)for(size_t i=0;i<tn;i++){T.p[i]*=1e12f;T.q[i]*=1e12f;} stale=true; }
+        else if(tn>N){ if(stale||HN<tn*2)stale=true; else for(size_t i=N;i<tn;i++)ins(i); }
+        if(!tn){bad=true;break;}
       }
-      if(slot[d]>=0){ uint64_t b=1ull<<slot[d]; if(last<0){ size_t j=0; for(auto&s:A) if(!(s.k&b))A[j++]=s; A.resize(j); if(!j)bad=true; } freeS|=b; used&=~b; slot[d]=-1; }
+      if(slot[d]>=0){ uint64_t b=1ull<<slot[d]; if(last<0){ const float z2[2]={0,0}; compact(z2,b); if(!tn)bad=true; } gx&=~b; lam&=~b; for(size_t i=0;i<tn;i++)T.k[i]&=~b; stale=true; freeS|=b; used&=~b; slot[d]=-1; }
     }
-    if(!bad){ float p0=0,p1=0; for(auto&s:A){ if(s.k>>63)p1+=s.p; else p0+=s.p; } if(p0+p1>0){ confidence=std::fabs(std::log((p0+1e-30f)/(p1+1e-30f))); res=p1>p0; } }
+    if(!bad){ float p0=0,p1=0; for(size_t i=0;i<tn;i++){ if((T.k[i]^gx)>>63)p1+=T.p[i]; else p0+=T.p[i]; } if(p0+p1>0){ confidence=std::fabs(std::log((p0+1e-30f)/(p1+1e-30f))); res=p1>p0; for(int c=0;c<2;c++){ float p=c?p1:p0; if(p>0)lm[c]=std::log(p)-scaled*27.631021f; } } }
     }
     for(int d:dl){slot[d]=-1;loc[d]=-1;} for(int s:S)isdet[s]=0; tm[2]+=tsc()-t1; return res; }
-  std::vector<int> alive;
 };
