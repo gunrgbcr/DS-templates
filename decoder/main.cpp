@@ -1,26 +1,20 @@
-#include "fast.hpp"
+// ./dec CASE [max_shots] [pred_out] ; env: HAND HAND2 AGAIN LOST A=delta,eps,K B=delta,eps,K REPS FIRST IDX NOTAIL
+#include "cascade.hpp"
 #include <time.h>
-#include <sys/stat.h>
-static double now(clockid_t c = CLOCK_THREAD_CPUTIME_ID) { timespec t; clock_gettime(c, &t); return t.tv_sec * 1e6 + t.tv_nsec * 1e-3; }
-static std::vector<uint8_t> slurp(const std::string& f) { FILE* h = fopen(f.c_str(), "rb"); if (!h) { perror(f.c_str()); exit(1); } struct stat s; fstat(fileno(h), &s); std::vector<uint8_t> v(s.st_size + 64); if (fread(v.data(), 1, s.st_size, h) != (size_t)s.st_size) exit(1); fclose(h); v.resize(s.st_size + 64); return v; }
-int main(int c, char** a) {
-  std::string dir = a[1]; long mx = c > 2 ? atol(a[2]) : 1L << 60; double t0 = now();
-  static fast::Decoder dec; if (getenv("GAIN")) dec.P.minGain = atof(getenv("GAIN")); if (getenv("R1")) dec.P.r1 = atoi(getenv("R1")); if (getenv("R2")) dec.P.r2 = atoi(getenv("R2")); if (getenv("SOLO")) dec.P.solo = atoi(getenv("SOLO")); if (getenv("THR")) dec.P.thr = atoi(getenv("THR")); if (getenv("ITERS")) dec.P.iters = atoi(getenv("ITERS")); if (getenv("PERT")) dec.P.perturb = atoi(getenv("PERT")); if (getenv("MARGIN")) dec.P.margin = atoi(getenv("MARGIN")); dec.load(dir + "/model.dem"); double ts = now() - t0;
-  auto dets = slurp(dir + "/dets.b8"); long n = std::min<long>(mx, (dets.size() - 64) / dec.nbytes);
-  std::vector<uint8_t> pred(n); std::vector<float> conf(n), us(n);
-  double best = 1e18;
-  int reps = getenv("REPS") ? atoi(getenv("REPS")) : 1;
-  for (int q = 0; q < reps; q++) { double t = now(); for (long i = 0; i < n; i++) { pred[i] = dec.decode(&dets[i * dec.nbytes]); conf[i] = dec.confidence; } best = std::min(best, now() - t); }
-  double f = 0; { double w = now(CLOCK_MONOTONIC); uint64_t x = __rdtsc(); while (now(CLOCK_MONOTONIC) - w < 20000); f = (__rdtsc() - x) / (now(CLOCK_MONOTONIC) - w); }
-  if (!getenv("NOTAIL")) for (long i = 0; i < n; i++) { uint64_t x = __rdtsc(); volatile bool p = dec.decode(&dets[i * dec.nbytes]); (void)p; us[i] = (__rdtsc() - x) / f; }
-  std::sort(us.begin(), us.end());
-  auto obs = slurp(dir + "/obs.b8"); long fail = 0; for (long i = 0; i < n; i++) fail += pred[i] != (obs[i] & 1);
-  auto mj = slurp(dir + "/meta.json"); std::string m((char*)mj.data(), mj.size()); int rounds = atoi(m.c_str() + m.find("\"rounds\":") + 9);
-  double u = best / n;
-  printf("{\"shots\": %ld, \"failures\": %ld, \"us_per_shot\": %.3f, \"us_per_round\": %.3f, \"p99\": %.2f, \"p99.9\": %.2f, \"setup_ms\": %.0f}\n", n, fail, u, u / rounds, us[n * 99 / 100], us[n * 999 / 1000], ts / 1000);
-  fprintf(stderr, "strong %.4f\n", (double)dec.nstrong / n / (reps + !getenv("NOTAIL")));
-#ifdef PROF
-  const char* nm[] = {"extract", "fillB", "solveB", "walk+near", "fillA", "relax", "solveA", "rest"}; for (int i = 0; i < 8; i++) fprintf(stderr, "%s %.3f  ", nm[i], dec.tick[i] / f / n); fprintf(stderr, "\n");
-#endif
-  if (c > 3) { FILE* h = fopen(a[3], "wb"); fwrite(pred.data(), 1, n, h); fclose(h); h = fopen((std::string(a[3]) + ".conf").c_str(), "wb"); fwrite(conf.data(), 4, n, h); fclose(h); }
-}
+static double now(clockid_t c=CLOCK_THREAD_CPUTIME_ID){timespec t;clock_gettime(c,&t);return t.tv_sec*1e6+t.tv_nsec*1e-3;}
+static std::vector<uint8_t> rd(const std::string&f){std::ifstream i(f,std::ios::binary);return {(std::istreambuf_iterator<char>(i)),{}};}
+int main(int c,char**a){
+  std::string d=a[1]; static cascade::Decoder D; auto g=[&](const char*n,double x){const char*s=getenv(n);return s?atof(s):x;};
+  D.P.hand=g("HAND",D.P.hand);D.P.hand2=g("HAND2",D.P.hand2);D.P.again=g("AGAIN",D.P.again);D.P.lost=g("LOST",D.P.lost);
+  auto sw=[&](const char*n,cascade::Sweep&s){const char*e=getenv(n); if(e)sscanf(e,"%f,%f,%d",&s.delta,&s.eps,&s.K);}; sw("A",D.P.a);sw("B",D.P.b);
+  double t=now(); D.load(d+"/model.dem"); double setup=now()-t;
+  auto X=rd(d+"/dets.b8"); long first=g("FIRST",0),n=(long)X.size()/D.nbytes-first; X.resize(X.size()+64); if(c>2)n=std::min(n,atol(a[2])); const uint8_t*x=&X[first*D.nbytes];
+  std::vector<uint8_t> p(n); std::vector<float> cf(n),us(n); double best=1e18; int reps=g("REPS",1);
+  for(int q=0;q<reps;q++){ D.shots=D.look=D.handed=D.wide=D.fell=0; t=now(); for(long i=0;i<n;i++){p[i]=D.decode(x+i*D.nbytes);cf[i]=D.confidence;} best=std::min(best,now()-t);} 
+  if(getenv("PROF")){ double T=0; for(int i=0;i<3;i++)T+=D.H.tm[i]; uint64_t q0=__rdtsc(); double w=now(CLOCK_MONOTONIC); while(now(CLOCK_MONOTONIC)-w<10000); double f=(__rdtsc()-q0)/(now(CLOCK_MONOTONIC)-w); double h=D.H.s_n; fprintf(stderr,"per handed shot: dual %.1f F %.1f E %.1f lists %.1f sweep %.1f us; cand %.0f states %.0f\n",D.H.tm[3]/f/h,D.H.tm[4]/f/h,D.H.tm[5]/f/h,D.H.tm[1]/f/h,D.H.tm[2]/f/h,D.H.s_cand/h,D.H.s_states/h); }
+  double hs=(double)D.handed/n,ws=(double)D.wide/n,ls=(double)D.look/n; long fl=D.fell;
+  if(!getenv("NOTAIL")){ for(long i=0;i<n;i++){ double u=now(CLOCK_MONOTONIC); D.decode(x+i*D.nbytes); us[i]=now(CLOCK_MONOTONIC)-u; } std::sort(us.begin(),us.end()); }
+  auto O=rd(d+"/obs.b8"); long f=0; for(long i=0;i<n;i++)f+=p[i]!=(O[first+i]&1);
+  auto m=rd(d+"/meta.json"); m.push_back(0); int R=atoi(strstr((char*)m.data(),"\"rounds\":")+9);
+  printf("{\"shots\": %ld, \"failures\": %ld, \"us_per_shot\": %.3f, \"us_per_round\": %.3f, \"p99\": %.2f, \"p99.9\": %.2f, \"max\": %.0f, \"looked\": %.5f, \"handed\": %.5f, \"wide\": %.5f, \"fell_back\": %ld, \"none\": %ld, \"setup_ms\": %.0f}\n",n,f,best/n,best/n/R,us[n*99/100],us[n*999/1000],us[n-1],ls,hs,ws,fl,D.none,setup/1e3);
+  if(c>3){std::ofstream o(a[3],std::ios::binary);o.write((char*)p.data(),n);std::ofstream q(std::string(a[3])+".conf",std::ios::binary);q.write((char*)cf.data(),4*n);} }

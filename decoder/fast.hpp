@@ -333,11 +333,11 @@ struct Decoder {
     minB(); lap(5); sv->solve(nd, M, B, mt); 
     int par = parity(mt); nB += used.size(); lap(6);
     int c = conf(P.thr); confidence = c / (2 * P.scale);
-    if (c < P.thr) { nstrong++; par = strong(mt, P.iters); }
+    par0 = par; if (c < P.thr && P.iters) { nstrong++; par = strong(mt, P.iters); }
     lap(3);
     return par;
   }
-  long nstrong = 0;
+  long nstrong = 0; int par0 = 0;
   int parity(const int* mt) { int par = 0; for (int i = 0; i < nd; i++) { if (mt[i] == BND) par ^= B[i] & 1; else if (mt[i] > i) par ^= M->a[i][mt[i]] & 1; } return par; }
   // Lower bound on the extra weight needed to flip the observable: shortest left-right walk outside the dual balls, cut off at lim.
   int conf(int lim) {
