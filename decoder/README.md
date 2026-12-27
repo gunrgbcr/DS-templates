@@ -7,11 +7,11 @@ Blind exams: fresh simulated shots the builders never saw, answers hidden from t
 
 | Distance | Shots | This decoder | PyMatching with correlations | Tesseract, strong (beam 20 with climbing, 21 orders) | Shots only ours / only Tesseract got wrong |
 |---|---|---|---|---|---|
-| 7 | 1,000,000 | **459** failures, 0.58 us per round | 807, 1.6 | 497, 2,300 | 47 / 85, p = 0.001 |
-| 9 | 4,000,000 | **462**, 0.52 | 892, 3.0 | 507, 5,500 | 70 / 115, p = 0.001 |
-| 11 | 5,000,000 | **155**, 0.66 | 332, 5.4 | 154, 26,000 | 40 / 39, a tie |
+| 7 | 2,000,000 | **914** failures, 0.58 us per round | 1,595, 1.6 | 979, 2,300 | 94 / 159, p = 5e-05 |
+| 9 | 4,500,000 | **523**, 0.52 | 1,004, 3.0 | 565, 5,500 | 82 / 124, p = 0.004 |
+| 11 | 5,300,000 | **164**, 0.66 | 346, 5.4 | 163, 26,000 | 42 / 41, a tie |
 
-Distances 9 and 11 are two exams each. At distance 9 they gave 215 against 251 and 247 against 256; at distance 11, 58 against 54 and 97 against 100.
+Each exam on its own, ours against strong Tesseract: distance 7: 455 to 482, 459 to 497; distance 9: 61 to 58, 215 to 251, 247 to 256; distance 11: 9 to 9, 58 to 54, 97 to 100. The small example below, with 100,000 shots, goes the other way: 49 to 42.
 
 At p = 0.2%, same rules:
 
@@ -53,4 +53,4 @@ Compare with Tesseract at its strong setting (slow, so it takes a share of the s
     python3 bench/strong_score.py case7 case7/ours.bin
     python3 bench/score.py case7 case7/ours.bin
 
-Seeds of the exams: 930071 (distance 7), 930091 and 940091 (9), 930111 and 940111 (11); at p = 0.2%, 920072, 920092 and 920112. `robust.cpp` feeds it garbage and checks that two decoders in one program agree; build it with `-fsanitize=address,undefined`.
+Seeds of the exams: 910071 and 930071 (distance 7), 910091, 930091 and 940091 (9), 910111, 930111 and 940111 (11); at p = 0.2%, 920072, 920092 and 920112. `robust.cpp` feeds it garbage and checks that two decoders in one program agree; build it with `-fsanitize=address,undefined`.
