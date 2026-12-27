@@ -14,12 +14,15 @@ template<class T>
 class set {
 protected:
     set* parent=this;
-    record<T>* groupInfo;
+    record<T>* groupInfo = nullptr;
     int& getSize();
 public:
     bool active = true;
     set()=default;
     set(int publicId);
+    set(const set&)=delete; //owns groupInfo, and parent may point to itself
+    set& operator=(const set&)=delete;
+    int getPublicId() const; //meaningful on the head of a group, 0 if there is no record
     virtual set* union_sets(set* i,set* j);
     virtual ~set() {
         delete groupInfo;
@@ -88,18 +91,26 @@ set<T>::set(int publicId) {
 
 template <class T>
 int& set<T>::getSize() {
+    if (!this->groupInfo) {
+        throw std::logic_error("set has no group record");
+    }
     return this->groupInfo->getSize();
+}
+
+template <class T>
+int set<T>::getPublicId() const {
+    return this->groupInfo ? this->groupInfo->getId() : 0;
 }
 
 template<class T>
 set<T>* set<T>::union_sets(set* i,set* j) {
+    if (!i || !j) {
+        return nullptr; //TODO throw?
+    }
     set* max=i->findHead();
     set* min=j->findHead();
     if(min==max){
         return max;
-    }
-    if (!min || !max) {
-        return nullptr; //TODO throw?
     }
    orderBySize(max,min);
    min->parent=max;
@@ -109,10 +120,15 @@ set<T>* set<T>::union_sets(set* i,set* j) {
 
 template <class T, template<class> class set>
 class uf {
-    Avl<set<T>> internal_sets;
-    Avl<int> public_set_ids;
+    Avl<unique_ptr<set<T>>> internal_sets;
+    Avl<unique_ptr<int>> public_set_ids;
     hash_table<T> members;
     int next_internal_id = 1;
+
+    set<T>* find_internal_set(int internal_id) {
+        unique_ptr<set<T>>* found = internal_sets.find(internal_id);
+        return found ? found->get() : nullptr;
+    }
 public:
     uf()=default;
     ~uf()=default;
@@ -126,11 +142,11 @@ public:
         if (publicSetId <= 0) {
             throw std::invalid_argument("INVALID_INPUT");
         }
-        int* internal_id = public_set_ids.find(publicSetId);
+        unique_ptr<int>* internal_id = public_set_ids.find(publicSetId);
         if(!internal_id){
             return nullptr;
         }
-        return internal_sets.find(*internal_id);
+        return find_internal_set(**internal_id);
     }
     
     set<T>* find_set_of_member(int member_id) {
@@ -143,11 +159,11 @@ public:
         } catch (const std::out_of_range&) {
             return nullptr;
         }
-        set<T>* temp = internal_sets.find(key);
+        set<T>* temp = find_internal_set(key);
         if (!temp) {
             return nullptr;
         }
-        return temp->findHead();
+        return static_cast<set<T>*>(temp->findHead());
     }
     
     set<T>* get_original_set_of_member(int member_id) {
@@ -160,7 +176,7 @@ public:
         } catch (const std::out_of_range&) {
             return nullptr;
         }
-        return internal_sets.find(key);
+        return find_internal_set(key);
     }
     
     void add_set(int publicSetId) {
@@ -208,8 +224,8 @@ public:
         if(!target || !target->active){
             throw std::invalid_argument("Set does not exist");
         }
-        int* internal_id = public_set_ids.find(publicSetId);
-        insert(member_id, internal_id, memeber);
+        unique_ptr<int>* internal_id = public_set_ids.find(publicSetId);
+        insert(member_id, internal_id->get(), memeber);
     }
     
     void insert(int member_id, int* internal_id, T* memeber) {
@@ -226,31 +242,43 @@ public:
     set<T>* get_member_leaf_set(int member_id) {
         if (member_id <= 0) throw std::invalid_argument("INVALID_INPUT");
         int internal_id = members.find_key(member_id);
-        return internal_sets.find(internal_id);
+        return find_internal_set(internal_id);
     }
+    // Merges the member's whole group into the given set; the group's own public id is retired.
+    // Returns nullptr if the set or the member does not exist, or either one was removed.
     set<T>* add_member_to_set(int member_id, int publicSetId) {
         if (member_id <= 0 || publicSetId <= 0) {
             throw std::invalid_argument("INVALID_INPUT");
         }
         set<T>* merging=get_set(publicSetId);
         set<T>* merged=find_set_of_member(member_id);
-        if(merging && merging->active){
-            return merging->union_sets(merging,merged);
+        if(!merging || !merging->active || !merged || !merged->active){
+            return nullptr;
         }
-        return nullptr;
+        if(merging->findHead() == merged){
+            return merged;
+        }
+        int absorbedId = merged->getPublicId(); //read before the union swaps ids
+        set<T>* absorbed = absorbedId > 0 ? get_set(absorbedId) : nullptr;
+        bool retireId = absorbed && absorbed->findHead() == merged;
+        set<T>* head = static_cast<set<T>*>(merging->union_sets(merging,merged));
+        if(retireId){
+            public_set_ids.remove(absorbedId);
+        }
+        return head;
     }
     
      set<T>* merge_sets(int publicSetId1,int publicSetId2) {
         if (publicSetId1 <= 0 || publicSetId2 <= 0) {
             throw std::invalid_argument("INVALID_INPUT");
         }
-        if(publicSetId1 == publicSetId2){
-            return get_set(publicSetId1);
-        }
         set<T>* s1=get_set(publicSetId1);
         set<T>* s2=get_set(publicSetId2);
         if(!s1 || !s1->active || !s2 || !s2->active){
             throw std::invalid_argument("set not found");
+        }
+        if(publicSetId1 == publicSetId2){
+            return s1;
         }
         s1 = static_cast<set<T>*> (s1->union_sets(s1,s2));
         public_set_ids.remove(publicSetId2);

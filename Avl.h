@@ -4,9 +4,10 @@
 
 #pragma once
 #include <math.h>
+#include <algorithm>
 #include <stdexcept>
-using namespace std;
 #include <memory>
+#include <utility>
 using std::shared_ptr;
 using std::unique_ptr;
 using std::make_unique;
@@ -28,7 +29,7 @@ public: struct node {
         node *prev;
         node() = default;
         explicit node(T data, int id, node* parent=nullptr, node* left=nullptr,node* right=nullptr)
-         :data(move(data)),id(id),parent(parent),left(left),right(right),  height(0), next(nullptr),prev(nullptr) {}
+         :data(std::move(data)),id(id),parent(parent),left(left),right(right),  height(0), next(nullptr),prev(nullptr) {}
         ~node() {
             this->prev = nullptr;
             this->next = nullptr;
@@ -53,7 +54,7 @@ public: struct node {
         void updateHeight() {
             int leftH = this->left ? this->left->height : -1;
             int rightH = this->right ? this->right->height : -1;
-            this->height = max(leftH, rightH) + 1;
+            this->height = std::max(leftH, rightH) + 1;
         }
     };
 private:
@@ -171,6 +172,14 @@ private:
             node* runner=&temp;
 
             while (flat1 && flat2) {
+                if (flat1->id == flat2->id) {   //duplicate id: keep flat1's node
+                    node* duplicate=flat2;
+                    flat2=flat2->right;
+                    duplicate->left=nullptr;    //disconnect to work with dtor
+                    duplicate->right=nullptr;
+                    delete duplicate;
+                    continue;
+                }
                 if (flat1->id < flat2->id) {
                     runner->right=flat1;
                     runner->next=flat1;
@@ -228,6 +237,8 @@ private:
 
     public:
         Avl()=default; //init
+        Avl(const Avl&)=delete; //nodes are owned by a single tree
+        Avl& operator=(const Avl&)=delete;
         ~Avl() {
             delete this->root;
         }
@@ -256,7 +267,7 @@ private:
         void insert(int id, T data) {
 
             if (!this->root) {
-                this->root=new node(move(data),id);
+                this->root=new node(std::move(data),id);
                 return;
             }
             if (findNode(id)) {
@@ -267,7 +278,7 @@ private:
             while (true) {
                 if (id<climber->id) {
                     if (!climber->left ) {
-                        climber->left=new node(move(data),id,climber);
+                        climber->left=new node(std::move(data),id,climber);
                         node* newNode = climber->left;
                         newNode->next = climber;
                         newNode->prev = climber->prev;
@@ -282,7 +293,7 @@ private:
                 }
                 else {
                     if (!climber->right) {
-                        climber->right=new node(move(data),id,climber);
+                        climber->right=new node(std::move(data),id,climber);
                         node* newNode = climber->right;
                         newNode->prev = climber;
                         newNode->next = climber->next;
@@ -319,7 +330,7 @@ private:
                         roll_RR(climber->parent);
                         return;
                     }
-                    throw runtime_error("error 117");
+                    throw std::runtime_error("error 117");
                 }
                 if (bf==-2) {
                     bfc=climber->parent->right->getBalanceFactor();
@@ -331,7 +342,7 @@ private:
                         roll_LL(climber->parent);
                         return;
                     }
-                    throw runtime_error("error 128");
+                    throw std::runtime_error("error 128");
                 }
                 climber=climber->parent;
             }
@@ -354,7 +365,7 @@ private:
 
             if (newPosition != target) {    //swap
                 target->id = newPosition->id;
-                target->data = move(newPosition->data);
+                target->data = std::move(newPosition->data);
             }
             if (!newPosition->parent) {
                 this->root = newPosition->left ? newPosition->left : newPosition->right;
@@ -406,7 +417,7 @@ private:
                 if(climber->right){
                     rightHeight = climber->right->height;
                 }
-                climber->height = max(leftHeight, rightHeight) + 1;
+                climber->height = std::max(leftHeight, rightHeight) + 1;
                 int currentBalance = climber->getBalanceFactor();
                 if(currentBalance == 2){
                     if(climber->left->getBalanceFactor() >= 0){
@@ -442,8 +453,8 @@ private:
             }
             return &(target->data);
         }
-        void merge(Avl& other) {        // doesnt include prev,next treatment
-            if (!other.root) {
+        void merge(Avl& other) {        // empties other; on duplicate ids this tree's data is kept
+            if (this == &other || !other.root) {
                 return;
             }
             if (!this->root) {

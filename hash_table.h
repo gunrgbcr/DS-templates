@@ -34,7 +34,7 @@ class hash_table {
 
         node():secondId(0),key(0),value(nullptr),occupied(false){};
         ~node() = default;
-        node(int key, unique_ptr<V> value) :secondId(0),key(key), value(move(value)), occupied(false) {}
+        node(int key, unique_ptr<V> value) :secondId(0),key(key), value(std::move(value)), occupied(false) {}
 
         int getSecondId() const {
             return secondId;
@@ -52,36 +52,54 @@ class hash_table {
     constexpr static int step_mod = 2;
 
     void resize() {
+        constexpr int primes_count = sizeof(primes) / sizeof(primes[0]);
+        if (prime_counter + 1 >= primes_count) {
+            return; // already at the largest capacity, keep filling it
+        }
         int temp_cap = capacity;
+        node* arr2 = new node[primes[prime_counter + 1]];
         prime_counter++;
         capacity = primes[prime_counter];
-        node* arr2 = new node[capacity];
         node* temp = arr;
         arr = arr2;
         occupiedSpace = 0;
         for (int i = 0; i < temp_cap; i++) {
             if (temp[i].occupied) {
-                this->insert(temp[i].key,temp[i].secondId,move( temp[i].value));
+                this->insert(temp[i].key,temp[i].secondId,std::move(temp[i].value));
             }
         }
         delete[] temp;
 }
+    // remainder in [0, m), also for negative x
+    static int mod(int x, int m) {
+        int rem = x % m;
+        return rem < 0 ? rem + m : rem;
+    }
+
     int h(int x) const {
-        return x % capacity;
+        return mod(x, capacity);
     }
 
     int r(int x) const {
-        return 1 + (x % (capacity - step_mod));
+        return 1 + mod(x, capacity - step_mod);
+    }
+
+    int probe(int x, int k) const {
+        // long long: k * r(x) can exceed int in large tables
+        return static_cast<int>((h(x) + static_cast<long long>(k) * r(x)) % capacity);
     }
 
     int insertHashed(int x, int k) const {
         if (k == capacity) {
             throw out_of_range("table full");
         }
-        int target = (h(x) + k * r(x)) % capacity;
+        int target = probe(x, k);
         assert(target >= 0);
         if (!arr[target].occupied) {
             return target;
+        }
+        if (arr[target].key == x) {
+            throw std::invalid_argument("key already exists");
         }
         return insertHashed(x, k + 1);
     }
@@ -94,7 +112,7 @@ class hash_table {
         if (k == capacity) {
             throw out_of_range("not found");
         }
-        int target = (h(x) + k * r(x)) % capacity;
+        int target = probe(x, k);
         if (!arr[target].occupied) {
             throw out_of_range("not found");
         }
@@ -123,7 +141,7 @@ public:
     void insert(int key, int secondId, unique_ptr<V> value) {
         int hashed = insert_hash(key);
         arr[hashed].key = key;
-        arr[hashed].value = move(value);
+        arr[hashed].value = std::move(value);
         arr[hashed].secondId = secondId;
         arr[hashed].occupied = true;
         occupiedSpace++;
